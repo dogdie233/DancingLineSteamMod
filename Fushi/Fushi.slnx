@@ -1,0 +1,7 @@
+<Solution>
+  <Configurations>
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="Fushi.vcxproj" Id="08e51bac-79f4-4fcd-b010-a033be21584a" />
+</Solution>

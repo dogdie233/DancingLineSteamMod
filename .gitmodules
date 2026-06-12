@@ -1,0 +1,9 @@
+[submodule "minhook"]
+	path = minhook
+	url = https://github.com/TsudaKageyu/minhook.git
+[submodule "kananlib"]
+	path = kananlib
+	url = https://github.com/cursey/kananlib.git
+[submodule "Il2CppInterop"]
+	path = Il2CppInterop
+	url = https://github.com/dogdie233/Il2CppInterop-DancingLineSteam
