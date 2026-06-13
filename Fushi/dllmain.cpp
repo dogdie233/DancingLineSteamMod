@@ -1,10 +1,12 @@
-﻿// dllmain.cpp : 定义 DLL 应用程序的入口点。
+// dllmain.cpp : 定义 DLL 应用程序的入口点。
 #define NOMINMAX
 #include "proxy.h"
+#include "log.h"
 #include "windows.h"
 #include "MinHook.h"
 #include <intrin.h>
 #include <climits>
+#include <cstring>
 #include <iostream>
 
 #include <algorithm>
@@ -14,8 +16,8 @@
 #include <utility/Scan.hpp>
 
 // 全局句柄
-static HMODULE g_hGameAssembly = NULL;
-static HMODULE g_hUnityPlayer = NULL;
+HMODULE g_hGameAssembly = NULL;
+HMODULE g_hUnityPlayer = NULL;
 
 std::vector<std::string> g_il2cppFuncNames = {
     "il2cpp_init",
@@ -253,17 +255,23 @@ static std::optional<std::pair< uint8_t*, size_t>> FindSection(HMODULE module, c
 {
 	auto* base = (uint8_t*)module;
 	auto* pDos = (PIMAGE_DOS_HEADER)base;
-	if (pDos->e_magic != IMAGE_DOS_SIGNATURE)
+	if (pDos->e_magic != IMAGE_DOS_SIGNATURE) {
+		LOG_WARN("FindSection: invalid DOS signature in module 0x%p", module);
 		return std::nullopt;
+	}
 	auto* pNt = (PIMAGE_NT_HEADERS)(base + pDos->e_lfanew);
-	if (pNt->Signature != IMAGE_NT_SIGNATURE)
+	if (pNt->Signature != IMAGE_NT_SIGNATURE) {
+		LOG_WARN("FindSection: invalid NT signature in module 0x%p", module);
 		return std::nullopt;
+	}
 	auto* pSection = IMAGE_FIRST_SECTION(pNt);
 	for (WORD i = 0; i < pNt->FileHeader.NumberOfSections; i++)
 	{
 		if (memcmp(pSection[i].Name, sectionName.data(), sectionName.size()) == 0)
 			return std::make_pair(base + pSection[i].VirtualAddress, pSection[i].Misc.VirtualSize);
 	}
+	LOG_VERBOSE("FindSection: section '%.*s' not found in module 0x%p",
+	            (int)sectionName.size(), sectionName.data(), module);
 	return std::nullopt;
 }
 
@@ -286,32 +294,45 @@ static uintptr_t FindFunctionByStringXref(HMODULE module, const std::string& str
 
     // Step 0: 找rdata段
     auto rDataSection = FindSection(module, ".rdata");
-    if (!rDataSection.has_value())
+    if (!rDataSection.has_value()) {
+        LOG_WARN("FindFunctionByStringXref: .rdata section not found in module 0x%p", module);
         return 0;
+    }
 
     // Step 1: 在模块中搜索以 null 结尾的字符串 (在 .rdata)
     auto strAddr = scan_string((uintptr_t)rDataSection->first, (size_t)rDataSection->second, str, true);
-    if (!strAddr)
+    if (!strAddr) {
+        LOG_WARN("FindFunctionByStringXref: string '%s' not found in .rdata", str.c_str());
         return 0;
+    }
+    LOG_VERBOSE("FindFunctionByStringXref: found '%s' at 0x%p", str.c_str(), *strAddr);
 
     // Step 2: 搜索引用此地址的位移 (movups xmm0, xmmword ptr cs:...)
     auto dispAddr = scan_displacement_reference(module, *strAddr);
-    if (!dispAddr)
+    if (!dispAddr) {
+        LOG_WARN("FindFunctionByStringXref: no displacement reference to 0x%p", *strAddr);
         return 0;
+    }
 
     // Step 3: 找到包含此位移的指令起始地址
     auto resolved = resolve_instruction(*dispAddr);
-    if (!resolved)
+    if (!resolved) {
+        LOG_WARN("FindFunctionByStringXref: failed to resolve instruction at 0x%p", *dispAddr);
         return 0;
+    }
 
     // Step 4: 从此指令开始向下扫描第一个 call
     auto callAddr = scan_opcode(resolved->addr, 200, 0xE8);
-    if (!callAddr)
+    if (!callAddr) {
+        LOG_WARN("FindFunctionByStringXref: no call instruction found after 0x%p", resolved->addr);
         return 0;
+    }
 
     // Step 5: 解析 call rel32 的目标地址
     // call 指令: E8 xx xx xx xx (5字节), 位移在 callAddr+1
-    return calculate_absolute(*callAddr + 1);
+    auto funcAddr = calculate_absolute(*callAddr + 1);
+    LOG_VERBOSE("FindFunctionByStringXref: resolved function at 0x%p", funcAddr);
+    return funcAddr;
 }
 
 // 扫描函数内所有 "lea string → call → mov cs:qword, rax" 模式
@@ -322,17 +343,25 @@ static std::vector<ExportedFuncBinding> ScanIl2CppBinding()
 
     std::vector<ExportedFuncBinding> result;
 
+    LOG_INFO("ScanIl2CppBinding: searching for IL2CPP export bindings...");
 	auto funcAddr = FindFunctionByStringXref(g_hUnityPlayer, "GameAssembly.dll");
-    if (funcAddr == 0)
+    if (funcAddr == 0) {
+        LOG_ERROR("ScanIl2CppBinding: failed to locate binding function via 'GameAssembly.dll' xref");
         return result;
+    }
+    LOG_VERBOSE("ScanIl2CppBinding: binding function at 0x%p", funcAddr);
 
     auto bounds = determine_function_bounds(funcAddr);
-    if (!bounds)
+    if (!bounds) {
+        LOG_ERROR("ScanIl2CppBinding: failed to determine function bounds for 0x%p", funcAddr);
         return result;
+    }
 
     auto rDataSection = FindSection(g_hUnityPlayer, ".rdata");
-    if (!rDataSection.has_value())
+    if (!rDataSection.has_value()) {
+        LOG_ERROR("ScanIl2CppBinding: .rdata section not found in UnityPlayer");
         return result;
+    }
 
     auto [rdataStart, rdataSize] = rDataSection.value();
     auto rdataEnd = rdataStart + rdataSize;
@@ -378,6 +407,8 @@ static std::vector<ExportedFuncBinding> ScanIl2CppBinding()
                         *globalAddr,
                         result.size()
                     });
+                    LOG_VERBOSE("ScanIl2CppBinding: bound '%s' -> qword_0x%llX",
+                                (const char*)lastStringAddr, *globalAddr);
                     lastStringAddr = 0;
                 }
             }
@@ -392,6 +423,7 @@ static std::vector<ExportedFuncBinding> ScanIl2CppBinding()
             return a.globalVarAddr < b.globalVarAddr;
         });
 
+    LOG_INFO("ScanIl2CppBinding: found %zu obfuscated export bindings", result.size());
     return result;
 }
 
@@ -412,29 +444,46 @@ static void* VirtualAllocNear(uintptr_t base, size_t size)
         void* p = VirtualAlloc((void*)addr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (p) return p;
     }
+    LOG_ERROR("VirtualAllocNear: failed to allocate %zu bytes near 0x%p (scanned +2GB range)", size, base);
     return nullptr;
 }
 
 static void RestoreIl2CppExportsAndPatchPlayer()
 {
+    LOG_INFO("RestoreIl2CppExportsAndPatchPlayer: starting...");
+
     // 1. 扫描所有被混淆的导出绑定
     g_gameIl2CppFuncBindings = ScanIl2CppBinding();
-    if (g_gameIl2CppFuncBindings.empty())
+    if (g_gameIl2CppFuncBindings.empty()) {
+        LOG_WARN("RestoreIl2CppExportsAndPatchPlayer: no bindings found, skipping export restore");
         return;
+    }
 
     size_t newCount = std::min(g_gameIl2CppFuncBindings.size(), g_il2cppFuncNames.size());
-    if (newCount == 0)
+    if (newCount == 0) {
+        LOG_WARN("RestoreIl2CppExportsAndPatchPlayer: newCount is 0, skipping");
         return;
+    }
+    LOG_INFO("RestoreIl2CppExportsAndPatchPlayer: restoring %zu exports", newCount);
 
     // 2. 解析现有 PE 导出表
     auto* base = (uint8_t*)g_hGameAssembly;
     auto* pDos = (PIMAGE_DOS_HEADER)base;
-    if (pDos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    if (pDos->e_magic != IMAGE_DOS_SIGNATURE) {
+        LOG_ERROR("RestoreIl2CppExportsAndPatchPlayer: invalid DOS signature in GameAssembly");
+        return;
+    }
     auto* pNt = (PIMAGE_NT_HEADERS)(base + pDos->e_lfanew);
-    if (pNt->Signature != IMAGE_NT_SIGNATURE) return;
+    if (pNt->Signature != IMAGE_NT_SIGNATURE) {
+        LOG_ERROR("RestoreIl2CppExportsAndPatchPlayer: invalid NT signature in GameAssembly");
+        return;
+    }
 
     auto& exportDataDir = pNt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-    if (exportDataDir.VirtualAddress == 0 || exportDataDir.Size == 0) return;
+    if (exportDataDir.VirtualAddress == 0 || exportDataDir.Size == 0) {
+        LOG_ERROR("RestoreIl2CppExportsAndPatchPlayer: GameAssembly has no export directory");
+        return;
+    }
 
     auto* pOldExport = (IMAGE_EXPORT_DIRECTORY*)(base + exportDataDir.VirtualAddress);
     DWORD* oldFuncs = (DWORD*)(base + pOldExport->AddressOfFunctions);
@@ -445,6 +494,7 @@ static void RestoreIl2CppExportsAndPatchPlayer()
     DWORD oldNameCount = pOldExport->NumberOfNames;
     DWORD totalFuncs = oldFuncCount + (DWORD)newCount;
     DWORD totalNames = oldNameCount + (DWORD)newCount;
+    LOG_VERBOSE("RestoreIl2CppExportsAndPatchPlayer: old exports: %u functions, %u names", oldFuncCount, oldNameCount);
 
     // 3. 计算名字字符串总大小
     size_t namesStrTotal = 0;
@@ -463,8 +513,12 @@ static void RestoreIl2CppExportsAndPatchPlayer()
     if (!pNewBase)
     {
         // 如果分配失败，说明附近没有足够内存，无法安全修改导出表
+        LOG_ERROR("RestoreIl2CppExportsAndPatchPlayer: VirtualAllocNear failed for %zu bytes near base 0x%p",
+                  allocSize, base);
         return;
     }
+    LOG_VERBOSE("RestoreIl2CppExportsAndPatchPlayer: new export table allocated at 0x%p (RVA=0x%lX, size=%zu)",
+                pNewBase, (DWORD)(pNewBase - base), allocSize);
 
     DWORD newBaseRVA = (DWORD)(pNewBase - base);
 
@@ -483,12 +537,16 @@ static void RestoreIl2CppExportsAndPatchPlayer()
 
     // 6. 追加新导出
     size_t strOffset = 0;
+    size_t restoredCount = 0;
     for (size_t i = 0; i < newCount; i++)
     {
         // 用混淆名从现有导出表获取函数指针
         auto funcPtr = (uintptr_t)GetProcAddress(g_hGameAssembly, g_gameIl2CppFuncBindings[i].pName);
-        if (!funcPtr)
+        if (!funcPtr) {
+            LOG_WARN("RestoreIl2CppExportsAndPatchPlayer: GetProcAddress failed for obfuscated name '%s'",
+                     g_gameIl2CppFuncBindings[i].pName);
             continue;
+        }
 
         DWORD funcRVA = (DWORD)(funcPtr - (uintptr_t)base);
         newFuncs[oldFuncCount + i] = funcRVA;
@@ -507,7 +565,9 @@ static void RestoreIl2CppExportsAndPatchPlayer()
 
         newOrdinals[oldNameCount + i] = (WORD)(oldFuncCount + i);
         strOffset += name.size() + 1;
+        restoredCount++;
     }
+    LOG_INFO("RestoreIl2CppExportsAndPatchPlayer: %zu/%zu exports restored", restoredCount, newCount);
 
     // 7. 按名字排序
     {
@@ -555,20 +615,31 @@ static void RestoreIl2CppExportsAndPatchPlayer()
 
     VirtualProtect(&exportDataDir, sizeof(exportDataDir), oldProtectHeader, &oldProtectHeader);
 
+    // 验证
 	auto found = GetProcAddress(g_hGameAssembly, "il2cpp_init");
-    std::cout << found;
+    if (found) {
+        LOG_INFO("RestoreIl2CppExportsAndPatchPlayer: verification OK - il2cpp_init resolved at 0x%p", found);
+    } else {
+        LOG_ERROR("RestoreIl2CppExportsAndPatchPlayer: verification FAILED - il2cpp_init not resolved!");
+    }
 }
 
 static void InstallHooks()
 {
-    if (MH_Initialize() != MH_OK)
+    LOG_INFO("InstallHooks: initializing MinHook...");
+    if (MH_Initialize() != MH_OK) {
+        LOG_ERROR("InstallHooks: MH_Initialize failed");
         return;
+    }
+    LOG_INFO("InstallHooks: MinHook initialized successfully");
 }
 
 static void UninstallHooks()
 {
+    LOG_INFO("UninstallHooks: disabling hooks and uninitializing MinHook...");
     MH_DisableHook(MH_ALL_HOOKS);
     MH_Uninitialize();
+    LOG_INFO("UninstallHooks: done");
 }
 
 // 使用 kananlib Pattern 替代手动 pattern/mask 数组扫描
@@ -584,6 +655,11 @@ static void PatchDllDetection(uint8_t* pTextStart, size_t textSize)
         // patch 偏移 7 处的条件跳转 (0F 84 ?? ?? ?? ??) 为无条件跳转: NOP + JMP
         // patch() 内部自动处理 VirtualProtect + FlushInstructionCache
         Patch::patch(*result + 7, { 0x90, 0xE9 });
+        LOG_INFO("PatchDllDetection: patched conditional jump -> unconditional at 0x%p (offset +7)", *result);
+    }
+    else
+    {
+        LOG_WARN("PatchDllDetection: pattern not found in .text (size=%zu)", textSize);
     }
 }
 
@@ -597,38 +673,54 @@ static void PatchTextSectionNop(uint8_t* pTextStart, size_t textSize)
 
     uintptr_t current = (uintptr_t)pTextStart;
     size_t remaining = textSize;
+    size_t patchCount = 0;
 
     while (auto result = pat.find(current, remaining))
     {
         // 11 字节全部 patch 为 NOP，patch() 内部自动处理内存保护
         Patch::patch(*result, { 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 });
+        LOG_VERBOSE("PatchTextSectionNop: patched 11 bytes NOP at 0x%p (#%zu)", *result, ++patchCount);
 
         auto offset = *result - current;
         current = *result + 1;
         remaining -= (offset + 1);
+    }
+
+    if (patchCount > 0) {
+        LOG_INFO("PatchTextSectionNop: %zu location(s) patched", patchCount);
+    } else {
+        LOG_WARN("PatchTextSectionNop: pattern not found in .text");
     }
 }
 
 // 在 GameAssembly.dll 的 .text 段中搜索并 patch 特征码
 static void PatchGameAssembly()
 {
+    LOG_INFO("PatchGameAssembly: searching .text section...");
     auto section = FindSection(g_hGameAssembly, ".text");
-    if (!section.has_value())
+    if (!section.has_value()) {
+        LOG_ERROR("PatchGameAssembly: .text section not found in GameAssembly");
         return;
+    }
 
     auto [pTextStart, textSize] = section.value();
-    if (!pTextStart || textSize == 0)
+    if (!pTextStart || textSize == 0) {
+        LOG_ERROR("PatchGameAssembly: .text section is empty");
         return;
+    }
+    LOG_INFO("PatchGameAssembly: .text at 0x%p, size=%zu", pTextStart, textSize);
 
     PatchDllDetection(pTextStart, textSize);
     PatchTextSectionNop(pTextStart, textSize);
+    LOG_INFO("PatchGameAssembly: done");
 }
 
-static void LoadGameAssembly()
+#pragma region Global-Metadata restore
+static void PrepareGlobalMetadataRestore()
 {
-    g_hGameAssembly = LoadLibraryA("GameAssembly.dll");
-    g_hUnityPlayer = LoadLibraryA("UnityPlayer.dll");
+
 }
+#pragma endregion
 
 BOOL APIENTRY DllMain(HMODULE hModule,
     DWORD  ul_reason_for_call,
@@ -638,22 +730,44 @@ BOOL APIENTRY DllMain(HMODULE hModule,
     switch (ul_reason_for_call)
     {
     case DLL_PROCESS_ATTACH:
+        // 初始化日志: 日志文件写在 DLL 同目录
+        {
+            char logPath[MAX_PATH];
+            GetModuleFileNameA(hModule, logPath, MAX_PATH);
+            char* lastSlash = strrchr(logPath, '\\');
+            if (lastSlash) {
+                strcpy_s(lastSlash + 1, MAX_PATH - (lastSlash + 1 - logPath), "Fushi.log");
+            }
+            LogInit(logPath);
+        }
+        LOG_INFO("DLL_PROCESS_ATTACH: starting initialization...");
+
         SetupProxy();
-        LoadGameAssembly();
+        LOG_INFO("DLL_PROCESS_ATTACH: proxy setup complete");
+
+        g_hGameAssembly = LoadLibraryA("GameAssembly.dll");
+        g_hUnityPlayer = LoadLibraryA("UnityPlayer.dll");
+        LOG_INFO("DLL_PROCESS_ATTACH: GameAssembly.dll @ 0x%p, UnityPlayer.dll @ 0x%p",
+                 g_hGameAssembly, g_hUnityPlayer);
 
         if (!g_hGameAssembly || !g_hUnityPlayer) {
+            LOG_FATAL("DLL_PROCESS_ATTACH: failed to load required DLL(s) - aborting init");
             break;
         }
 
         PatchGameAssembly();
         RestoreIl2CppExportsAndPatchPlayer();
+        PrepareGlobalMetadataRestore();
         InstallHooks();
+        LOG_INFO("DLL_PROCESS_ATTACH: initialization complete");
         break;
     case DLL_THREAD_ATTACH:
     case DLL_THREAD_DETACH:
         break;
     case DLL_PROCESS_DETACH:
+        LOG_INFO("DLL_PROCESS_DETACH: shutting down...");
         UninstallHooks();
+        LogShutdown();
         break;
     }
     return true;
